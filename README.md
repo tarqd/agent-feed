@@ -16,8 +16,11 @@ Example request to a connected agent
 
 | Tool | Arguments |
 | --- | --- |
-| create_feed | feed_id, title, optional description. Returns rss_url. |
+| create_feed | feed_id, title, optional description and instructions. Returns rss_url. |
 | list_feeds | No arguments. Returns IDs and metadata. |
+| get_feed_instructions | feed_id. Returns title, description and private writing instructions. |
+| set_feed_instructions | feed_id, instructions. An empty string clears the guidance. |
+| set_feed_description | feed_id, description. Updates the scope shown to agents and subscribers. |
 | publish_article | feed_id, title, body, optional format, link and retry_key |
 | get_feed_url | feed_id. Returns the current rss_url. |
 | rotate_feed_url | feed_id. Replaces the URL immediately. Resubscribe with the new URL. |
@@ -25,6 +28,15 @@ Example request to a connected agent
 Feed IDs are 1–64 lowercase letters, digits, underscores or hyphens starting with a letter or digit. Article titles allow 250 characters and article bodies allow 30,000 (UTF-16 units). Links are optional HTTP(S) URLs. Retry keys are unique per feed. Reusing a key with identical content returns the existing article ID.
 
 Each 256-bit random subscription URL serves RSS 2.0 with the 50 newest articles, most recent first. The database retains older articles and retry keys. Readers poll on their own schedule. Rotation cannot recall cached copies.
+
+## Feed descriptions and writing instructions
+
+Use `list_feeds` to pick a destination by its description, then call `get_feed_instructions` before drafting. The server asks agents to follow the guidance. It does not rewrite or reject articles based on writing style.
+
+- **Description** (up to 1,000 characters) explains what belongs in the feed. For example, “Weekly summaries of offshore wind projects in the North Atlantic.” It appears in the MCP listing and the RSS channel.
+- **Instructions** (up to 10,000 characters) guide the writing. For example, “Lead with what changed this week. Use one Markdown heading per project. Link to the primary source and state capacity in megawatts.” These are shared with authenticated MCP clients and omitted from RSS.
+
+Set either field when creating a feed or update them separately later. Updates preserve subscription URLs and existing articles.
 
 ## Rich articles
 

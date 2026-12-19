@@ -37,7 +37,7 @@ function render(feed, items, origin) {
   <title>${xml(feed.title)}</title>
   <link>${xml(origin)}/</link>
   <description>${xml(feed.description)}</description>
-  <lastBuildDate>${new Date(items[0]?.published ?? feed.created).toUTCString()}</lastBuildDate>
+  <lastBuildDate>${new Date(Math.max(items[0]?.published ?? feed.created, feed.description_updated)).toUTCString()}</lastBuildDate>
   ${items.map(article).join("\n")}
 </channel></rss>`;
 }
@@ -59,6 +59,11 @@ export class Catalog extends DurableObject {
       CREATE INDEX IF NOT EXISTS recent ON articles(feed_id, seq DESC);
     `);
     // Upgrade existing catalogs without rewriting article bodies or IDs.
+    const feedColumns = this.sql.exec("PRAGMA table_info(feeds)").toArray();
+    if (!feedColumns.some(c => c.name === "instructions"))
+      this.sql.exec("ALTER TABLE feeds ADD COLUMN instructions TEXT NOT NULL DEFAULT ''");
+    if (!feedColumns.some(c => c.name === "description_updated"))
+      this.sql.exec("ALTER TABLE feeds ADD COLUMN description_updated INTEGER NOT NULL DEFAULT 0");
     const columns = this.sql.exec("PRAGMA table_info(articles)").toArray();
     if (!columns.some(c => c.name === "format"))
       this.sql.exec("ALTER TABLE articles ADD COLUMN format TEXT NOT NULL DEFAULT 'text'");
@@ -77,10 +82,25 @@ export class Catalog extends DurableObject {
     if (name === "create_feed") {
       if (feed) return { error: "Feed ID already exists. Use get_feed_url." };
       const key = newKey();
-      sql.exec("INSERT INTO feeds VALUES (?, ?, ?, ?, ?)", feed_id, title, description ?? title, key, Date.now());
+      sql.exec("INSERT INTO feeds(feed_id,title,description,key,created,instructions) VALUES (?,?,?,?,?,?)",
+        feed_id, title, description ?? title, key, Date.now(), input.instructions ?? "");
       return subscription(key);
     }
     if (!feed) return { error: "Unknown feed ID" };
+    if (name === "get_feed_instructions") {
+      return { feed_id, title: feed.title, description: feed.description, instructions: feed.instructions };
+    }
+    if (name === "set_feed_instructions") {
+      sql.exec("UPDATE feeds SET instructions=? WHERE feed_id=?", input.instructions, feed_id);
+      return { feed_id, instructions: input.instructions };
+    }
+    if (name === "set_feed_description") {
+      if (description !== feed.description) {
+        sql.exec("UPDATE feeds SET description=?, description_updated=max(description_updated+1, ?) WHERE feed_id=?",
+          description, Date.now(), feed_id);
+      }
+      return { feed_id, description };
+    }
     if (name === "get_feed_url") return subscription(feed.key);
     if (name === "rotate_feed_url") {
       const key = newKey();
@@ -114,10 +134,10 @@ export class Catalog extends DurableObject {
   }
 
   read(key, origin, validator, head) {
-    const feed = this.sql.exec("SELECT * FROM feeds WHERE key=?", key).toArray()[0];
+    const feed = this.sql.exec("SELECT feed_id,title,description,created,description_updated FROM feeds WHERE key=?", key).toArray()[0];
     if (!feed) return missing();
     const latest = this.sql.exec("SELECT id FROM articles WHERE feed_id=? ORDER BY seq DESC LIMIT 1", feed.feed_id).toArray()[0];
-    const etag = '"rss1-' + (latest?.id ?? feed.created) + '"';
+    const etag = '"rss1-' + (latest?.id ?? feed.created) + "-" + feed.description_updated + '"';
     const rssHeaders = { ...headers, "Content-Type": "application/rss+xml; charset=utf-8", ETag: etag };
     if (validator === etag) return new Response(null, { status: 304, headers: rssHeaders });
     const items = this.sql.exec(`
@@ -134,9 +154,13 @@ const field = (max, trim = true) => (trim ? z.string().trim() : z.string()).min(
   s => s.isWellFormed() && !/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/u.test(s), "Invalid XML text");
 const feed_id = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/).describe("Feed ID, e.g. daily-news");
 const title = field(250);
+const description = field(1000).describe("Briefly explain which topics and articles belong in this feed. Visible to RSS subscribers.");
+const instructions = z.union([field(10000), z.literal("")]).describe("Private editorial guidance for agents, including tone, structure, formatting and sources. Empty string clears it.");
 
 async function mcp(request, store, origin) {
-  const server = new McpServer({ name: "agent-feed", title: "Agent Feed", version: "1.1.0" });
+  const server = new McpServer({ name: "agent-feed", title: "Agent Feed", version: "1.2.0" }, {
+    instructions: "Use list_feeds to choose a feed by description. Before drafting, call get_feed_instructions and follow its editorial guidance for the article."
+  });
   function tool(name, description, inputSchema, readOnlyHint = false, destructiveHint = false) {
     server.registerTool(name, {
       description, inputSchema, annotations: { readOnlyHint, destructiveHint, openWorldHint: false }
@@ -145,11 +169,14 @@ async function mcp(request, store, origin) {
       return { content: [{ type: "text", text: JSON.stringify(result) }], isError: !!result.error };
     });
   }
-  tool("create_feed", "Create a feed and return its private RSS URL.", { feed_id, title, description: field(1000).optional() });
-  tool("list_feeds", "List feeds without private URLs.", {}, true);
+  tool("create_feed", "Create a feed and return its private RSS URL.", { feed_id, title, description: description.optional(), instructions: instructions.optional() });
+  tool("list_feeds", "Choose a feed by ID, title and description of what belongs there.", {}, true);
+  tool("get_feed_instructions", "Read the feed description and private writing instructions before drafting an article.", { feed_id }, true);
+  tool("set_feed_instructions", "Replace private writing guidance for this feed. Send an empty string to clear.", { feed_id, instructions }, false, true);
+  tool("set_feed_description", "Update the brief description of what belongs in the feed, visible to agents and readers.", { feed_id, description }, false, true);
   tool("get_feed_url", "Retrieve a private subscription URL. Only share with intended readers.", { feed_id }, true);
   tool("rotate_feed_url", "Invalidate all existing subscriptions to this feed and return its new URL.", { feed_id }, false, true);
-  tool("publish_article", "Publish immediately. Prefer format=markdown for rich articles with headings, lists, tables, quotes, code, links and HTTPS images. Reuse retry_key for retries of the same article.", {
+  tool("publish_article", "Read get_feed_instructions before drafting. Publish immediately. Unless the feed specifies otherwise, prefer format=markdown for rich articles with headings, lists, tables, quotes, code, links and HTTPS images. Reuse retry_key for retries of the same article.", {
     feed_id, title, body: field(30000, false).refine(s => !!s.trim(), "Empty article"),
     format: z.enum(["text", "markdown", "html"]).optional().describe("Defaults to plain text. Use markdown for GitHub Flavored Markdown or html for styled HTML. Raw HTML and CSS pass through in both formats. Only publish trusted markup. Use absolute HTTP(S) links and HTTPS image URLs."),
     retry_key: field(128).optional(),

@@ -5,3 +5,6 @@ dist/
 *client*.json
 agent-inbox.txt
 Agent-RSS-Setup.txt
+
+# Subscription exports contain private feed URLs
+*.opml
