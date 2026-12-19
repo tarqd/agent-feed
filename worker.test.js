@@ -65,5 +65,24 @@ test("MCP to private RSS", async t => {
   const rotated = (await call("rotate_feed_url",a)).rss_url;
   assert.equal((await fetch(first)).status,404);
   assert.equal((await get(rotated)).item[1].guid,channel.item.guid);
+  const markdown = {
+    ...b, format:"markdown", title:"Notes", retry_key:"md-1",
+    body: '## Highlights\n\n**First** & second\n\n- News\n- [Docs](https://example.org)\n\n' +
+      '|Day|Total|\n|---|---|\n|Mon|42|\n\n~~~js\nconst x = 1;\n~~~\n\n<span style="color:navy">Live</span>'
+  };
+  const published = await call("publish_article",markdown);
+  assert.equal((await call("publish_article",markdown)).article_id,published.article_id);
+  await call("publish_article",{...markdown,format:"html"},true);
+  await call("publish_article",{...markdown,format:"pdf"},true);
+  const rich = (await get(second)).item;
+  assert.equal(rich.description, rich["content:encoded"]);
+  for (const part of ["<h2>Highlights</h2>", "<strong>First</strong>", "<ul>", "<table>",
+      '<a href="https://example.org">', "<pre><code", '<span style="color:navy">Live</span>'])
+    assert.ok(rich.description.includes(part), part);
+  const html = '<style>.lead{color:#359}</style><p class="lead" style="padding: 1em">A &amp; B ]]> 🐈</p>';
+  await call("publish_article",{...b,format:"html",title:"Styled",body:html});
+  const styled = (await get(second)).item[0];
+  assert.equal(styled.description,html);
+  assert.equal(styled["content:encoded"],html);
   await client.close();
 });

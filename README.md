@@ -12,19 +12,51 @@ Merge the private agent-rss-client.json entry into the MCP client's server confi
 
 Example request to a connected agent
 
-> Publish an article to inbox titled “Daily brief” with today's highlights. Use daily-YYYY-MM-DD with today's actual date as the retry key.
+> Publish an article to inbox titled “Daily brief” with today's highlights. Use Markdown with section headings and a short list of linked sources. Use daily-YYYY-MM-DD with today's actual date as the retry key.
 
 | Tool | Arguments |
 | --- | --- |
 | create_feed | feed_id, title, optional description. Returns rss_url. |
 | list_feeds | No arguments. Returns IDs and metadata. |
-| publish_article | feed_id, title, body, optional link and retry_key |
+| publish_article | feed_id, title, body, optional format, link and retry_key |
 | get_feed_url | feed_id. Returns the current rss_url. |
 | rotate_feed_url | feed_id. Replaces the URL immediately. Resubscribe with the new URL. |
 
-Feed IDs are 1–64 lowercase letters, digits, underscores or hyphens starting with a letter or digit. Article titles allow 250 characters and plain text bodies allow 30,000 (UTF-16 units). Links are optional HTTP(S) URLs. Retry keys are unique per feed. Reusing a key with identical content returns the existing article ID.
+Feed IDs are 1–64 lowercase letters, digits, underscores or hyphens starting with a letter or digit. Article titles allow 250 characters and article bodies allow 30,000 (UTF-16 units). Links are optional HTTP(S) URLs. Retry keys are unique per feed. Reusing a key with identical content returns the existing article ID.
 
 Each 256-bit random subscription URL serves RSS 2.0 with the 50 newest articles, most recent first. The database retains older articles and retry keys. Readers poll on their own schedule. Rotation cannot recall cached copies.
+
+## Rich articles
+
+Choose the optional `format` in `publish_article`. The title stays plain text.
+
+- `markdown` renders GitHub Flavored Markdown, including tables, lists, blockquotes and fenced code blocks. You can mix in HTML.
+- `html` passes your HTML and CSS through unchanged. Use absolute URLs for links and images. Inline styles work in more readers than style blocks.
+- `text` is the default. It displays markup literally and preserves line breaks. Existing articles retain this behavior.
+
+Example Markdown tool arguments
+
+```json
+{
+  "feed_id": "inbox",
+  "title": "Field notes",
+  "format": "markdown",
+  "body": "## On the water\\n\\n**Wind** rose from 12 to 18 knots.\\n\\n| Time | Wind |\\n| --- | --- |\\n| 9 am | 12 kt |\\n| Noon | 18 kt |"
+}
+```
+
+Example styled HTML tool arguments
+
+```json
+{
+  "feed_id": "inbox",
+  "title": "The afternoon outlook",
+  "format": "html",
+  "body": "<h2>Wind forecast</h2><p style='border-left:4px solid #16847c;padding-left:1em'><strong>18 knots</strong> from the southwest, easing after sunset.</p>"
+}
+```
+
+Only publish trusted markup. The service does not sanitize HTML or CSS in either rich format. It escapes the HTML for XML transport and places the full article in both `description` and `content:encoded`. Readers may filter styles or external images. Rendered Markdown is limited to 100,000 UTF-16 units. Keep the format and source identical when retrying a publication.
 
 ## Production deployments
 
