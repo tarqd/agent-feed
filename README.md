@@ -26,10 +26,18 @@ Feed IDs are 1–64 lowercase letters, digits, underscores or hyphens starting w
 
 Each 256-bit random subscription URL serves RSS 2.0 with the 50 newest articles, most recent first. The database retains older articles and retry keys. Readers poll on their own schedule. Rotation cannot recall cached copies.
 
+## Production deployments
+
+Cloudflare Workers Builds watches `tarqd/agent-feed`. Every push to `main`, including a merged pull request, starts a production build. Other branches do not deploy.
+
+Cloudflare installs the locked dependencies and runs `npm test` using Node 24. The pretest script bundles the Worker and the integration test exercises MCP and RSS locally. When the tests pass, Cloudflare runs `node update.js` to upload the tested bundle to the existing `agent-rss` Worker. The upload keeps the MCP secret and the existing Catalog storage. The build credential stays in Cloudflare.
+
+Check **Workers & Pages → agent-rss → Builds** for the status and logs. Manage the trigger in Cloudflare under **Settings → Builds**. Review changes to dependencies and deployment scripts before merging.
+
 ## Maintenance
 
 Use Node 24. Run `npm ci` and `npm test` to build and run a local end-to-end test. The test uses temporary storage and a fresh token. To retrieve the inbox URL from the live service, run `node subscribe.js /path/to/agent-rss-client.json /private/path/agent-inbox.txt`. This creates inbox if absent and replaces the output file.
 
-For a code update to this existing deployment, run the tests, set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (Workers Scripts Edit for this account), then run `node update.js`. The script uploads dist/index.js and preserves Worker secrets. The initial deployment used metadata.json with the v1 migration and MCP_TOKEN_SHA256 secret, with workers.dev enabled and previews disabled. Keep the Catalog class and personal object name stable.
+For a manual deployment outside Workers Builds, run the tests, set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (Workers Scripts Edit for this account), then run `node update.js`. The script uploads dist/index.js and preserves Worker secrets. The initial deployment used metadata.json with the v1 migration and MCP_TOKEN_SHA256 secret, with workers.dev enabled and previews disabled. Keep the Catalog class and personal object name stable.
 
 To replace the shared publishing credential, run `node config.js /private/path/new-client.json` with a new filename. Set the Worker secret MCP_TOKEN_SHA256 to the printed 64-character hex digest in Cloudflare Workers settings and deploy the change. Distribute the new client configuration only to trusted clients. Feed URLs are independent. If an agent credential was exposed, rotate subscription URLs too.
