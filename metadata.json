@@ -1,0 +1,9 @@
+{
+  "main_module": "index.js",
+  "compatibility_date": "2026-06-01",
+  "bindings": [
+    { "type": "durable_object_namespace", "name": "CATALOG", "class_name": "Catalog" }
+  ],
+  "migrations": { "new_tag": "v1", "steps": [{ "new_sqlite_classes": ["Catalog"] }] },
+  "observability": { "enabled": false }
+}

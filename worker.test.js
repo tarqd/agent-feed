@@ -1,0 +1,69 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes, createHash } from "node:crypto";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { XMLParser, XMLValidator } from "fast-xml-parser";
+
+test("MCP to private RSS", async t => {
+  const token = randomBytes(32).toString("base64url");
+  const mf = new Miniflare(convertV4MiniflareOptions({ cf:false,
+    modules: true, scriptPath: "dist/index.js", compatibilityDate: "2026-06-01",
+    durableObjects: { CATALOG: { className: "Catalog", useSQLite: true } },
+    bindings: { MCP_TOKEN_SHA256: createHash("sha256").update(token).digest("hex") }
+  }));
+  t.after(() => mf.dispose());
+  const url = new URL("/mcp", await mf.ready);
+  const headers = { authorization: "Bearer " + token };
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(url, { method:"POST", headers:{authorization:"Bearer "+"a".repeat(43)} })).status, 401);
+  assert.equal((await fetch(url, { headers:{...headers, origin:"https://example.org"} })).status, 403);
+  const client = new Client({name:"reader", version:"1"});
+  await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
+  assert.equal(client.getServerVersion().name, "agent-feed");
+  const call = async (name, args, error=false) => {
+    const res = await client.callTool({name,arguments:args});
+    assert.equal(!!res.isError,error,res.content[0].text);
+    if (!error) return JSON.parse(res.content[0].text);
+  };
+  assert.equal((await client.listTools()).tools.length,5);
+  const a = {feed_id:"a"}, b = {feed_id:"b"};
+  const {rss_url:first} = await call("create_feed",{...a,title:"A & <B>"});
+  const {rss_url:second} = await call("create_feed",{...b,title:"Other"});
+  assert.notEqual(first,second);
+  assert.equal((await call("get_feed_url",a)).rss_url,first);
+  await call("create_feed",{...a,title:"duplicate"},true);
+  const list = await call("list_feeds",{});
+  assert.equal(list.feeds.length,2);
+  assert.ok(!JSON.stringify(list).includes("/rss/"));
+  const get = async u => {
+    const r = await fetch(u);
+    assert.equal(r.status,200);
+    assert.match(r.headers.get("content-type"),/rss\+xml/);
+    const xml = await r.text();
+    assert.equal(XMLValidator.validate(xml),true);
+    return new XMLParser().parse(xml).rss.channel;
+  };
+  const article = {...a,title:"Hi & 🐈",body:"<script>\nA & B",link:"https://example.com/?a=2&b=1",retry_key:"k"};
+  await call("publish_article",{...article,link:"javascript:alert(1)"},true);
+  await call("publish_article",{...article,body:"bad\0text"},true);
+  const id = (await call("publish_article",article)).article_id;
+  assert.equal((await call("publish_article",article)).article_id,id);
+  await call("publish_article",{...article,title:"changed"},true);
+  const channel = await get(first);
+  assert.equal(channel.title,"A & <B>");
+  assert.equal(channel.item.title,article.title);
+  assert.equal(channel.item.link,article.link);
+  assert.equal(channel.item.description,"&lt;script&gt;<br/>A &amp; B");
+  assert.equal((await get(second)).item,undefined);
+  const etag = (await fetch(first,{method:"HEAD"})).headers.get("etag");
+  const poll = async () => (await fetch(first,{headers:{"if-none-match":etag}})).status;
+  assert.equal(await poll(),304);
+  await call("publish_article",{...a,title:"Updated",body:"New"});
+  assert.equal(await poll(),200);
+  const rotated = (await call("rotate_feed_url",a)).rss_url;
+  assert.equal((await fetch(first)).status,404);
+  assert.equal((await get(rotated)).item[1].guid,channel.item.guid);
+  await client.close();
+});

@@ -1,0 +1,19 @@
+{
+  "name": "agent-feed",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "build": "esbuild worker.js --bundle --minify --format=esm --platform=browser --external:cloudflare:* --external:node:* --outfile=dist/index.js",
+    "pretest": "npm run build"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "fast-xml-parser": "^5.12.1",
+    "miniflare": "^5.20261216.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  }
+}
