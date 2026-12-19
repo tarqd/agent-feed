@@ -28,7 +28,8 @@ test("MCP to private RSS", async t => {
     if (!error) return JSON.parse(res.content[0].text);
   };
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length,12);
+  assert.equal(tools.length,13);
+  assert.equal(tools.find(t => t.name === "set_feed_limit").annotations.destructiveHint,true);
   assert.equal(tools.find(t => t.name === "delete_article").annotations.destructiveHint,true);
   const a = {feed_id:"a"}, b = {feed_id:"b"};
   const {rss_url:first} = await call("create_feed",{...a,title:"A & <B>"});
@@ -172,6 +173,7 @@ test("MCP to private RSS", async t => {
     const post = await call("publish_article",{...b,title:"Entry "+i,body:"Post"});
     ids.push(post.article_id);
   }
+  assert.equal((await call("list_feeds",{})).feeds.find(f=>f.feed_id==="b").article_count,51);
   const fullTag = await tag();
   assert.equal((await get(second)).item[49].title,"Entry 1");
   await call("delete_article",{...b,article_id:ids[20]});
@@ -180,5 +182,45 @@ test("MCP to private RSS", async t => {
   assert.equal(window.length,50);
   assert.equal(window[49].title,"Entry 0");
   assert.ok(!window.some(i => i.title==="Entry 20"));
+
+  // Unlimited feeds keep more items than the RSS window. A lower cap takes effect immediately.
+  const info = async id => (await call("list_feeds",{})).feeds.find(f=>f.feed_id===id);
+  assert.equal((await info("b")).max_items,null);
+  assert.equal((await info("b")).article_count,50);
+  const originalTag = await tag();
+  for (const max_items of [0,-1,1.5]) await call("set_feed_limit",{...b,max_items},true);
+  await call("set_feed_limit",b,true);
+  await call("set_feed_limit",{feed_id:"unknown",max_items:2},true);
+  assert.equal(await tag(),originalTag);
+  const limit = await call("set_feed_limit",{...b,max_items:2});
+  assert.equal(limit.removed_count,48);
+  assert.equal((await info("b")).max_items,2);
+  assert.notEqual(await tag(),originalTag);
+  assert.deepEqual((await get(second)).item.map(i=>i.title),["Entry 50","Entry 49"]);
+  await call("get_article",{...b,article_id:ids[48]},true);
+  assert.equal((await info("a")).article_count,2);
+
+  const c = {feed_id:"c"};
+  const capped = await call("create_feed",{...c,title:"Rolling",max_items:2});
+  assert.equal(capped.max_items,2);
+  const post = {...c,body:"Test",title:"First",retry_key:"one"};
+  const firstPost = await call("publish_article",post);
+  const next = {...post,title:"Second",retry_key:"two"};
+  await call("publish_article",next);
+  await call("update_article",{...c,article_id:firstPost.article_id,revision:1,title:"Edited"});
+  assert.equal((await call("publish_article",next)).duplicate,true);
+  await call("publish_article",{...next,title:"Conflict"},true);
+  assert.equal((await info("c")).article_count,2);
+  const third = await call("publish_article",{...c,title:"Third",body:"Three"});
+  assert.equal(third.removed_count,1);
+  await call("publish_article",post,true);
+  assert.deepEqual((await get(capped.rss_url)).item.map(i=>i.title),["Third","Second"]);
+  assert.equal((await call("set_feed_limit",{...c,max_items:1})).removed_count,1);
+  assert.equal((await get(capped.rss_url)).item.title,"Third");
+  await call("publish_article",next,true);
+  await call("set_feed_limit",{...c,max_items:null});
+  await call("publish_article",{...c,title:"Fourth",body:"Four"});
+  assert.equal((await info("c")).max_items,null);
+  assert.equal((await info("c")).article_count,2);
   await client.close();
 });

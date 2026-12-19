@@ -83,6 +83,8 @@ export class Catalog extends DurableObject {
       this.sql.exec("ALTER TABLE feeds ADD COLUMN description_updated INTEGER NOT NULL DEFAULT 0");
     if (!feedColumns.some(c => c.name === "last_deleted"))
       this.sql.exec("ALTER TABLE feeds ADD COLUMN last_deleted INTEGER NOT NULL DEFAULT 0");
+    if (!feedColumns.some(c => c.name === "max_items"))
+      this.sql.exec("ALTER TABLE feeds ADD COLUMN max_items INTEGER CHECK(max_items > 0)");
     const columns = this.sql.exec("PRAGMA table_info(articles)").toArray();
     if (!columns.some(c => c.name === "format"))
       this.sql.exec("ALTER TABLE articles ADD COLUMN format TEXT NOT NULL DEFAULT 'text'");
@@ -100,18 +102,30 @@ export class Catalog extends DurableObject {
     const { feed_id, title, description } = input;
     const sql = this.sql;
     if (name === "list_feeds") {
-      return { feeds: sql.exec("SELECT feed_id, title, description FROM feeds ORDER BY feed_id").toArray() };
+      return { feeds: sql.exec(`
+        SELECT feed_id, title, description, max_items,
+          (SELECT count(*) FROM articles WHERE articles.feed_id=feeds.feed_id) AS article_count
+        FROM feeds ORDER BY feed_id
+      `).toArray() };
     }
     const feed = sql.exec("SELECT * FROM feeds WHERE feed_id=?", feed_id).toArray()[0];
     const subscription = key => ({ feed_id, rss_url: origin + "/rss/" + key + ".xml" });
     if (name === "create_feed") {
       if (feed) return { error: "Feed ID already exists. Use get_feed_url." };
       const key = newKey();
-      sql.exec("INSERT INTO feeds(feed_id,title,description,key,created,instructions) VALUES (?,?,?,?,?,?)",
-        feed_id, title, description ?? title, key, Date.now(), input.instructions ?? "");
-      return subscription(key);
+      const max_items = input.max_items ?? null;
+      sql.exec("INSERT INTO feeds(feed_id,title,description,key,created,instructions,max_items) VALUES (?,?,?,?,?,?,?)",
+        feed_id, title, description ?? title, key, Date.now(), input.instructions ?? "", max_items);
+      return { ...subscription(key), max_items };
     }
     if (!feed) return { error: "Unknown feed ID" };
+    if (name === "set_feed_limit") {
+      const { max_items } = input;
+      return this.ctx.storage.transactionSync(() => {
+        sql.exec("UPDATE feeds SET max_items=? WHERE feed_id=?", max_items, feed_id);
+        return { feed_id, max_items, removed_count: this.#prune(feed_id, max_items) };
+      });
+    }
     if (name === "get_feed_instructions") {
       return { feed_id, title: feed.title, description: feed.description, instructions: feed.instructions };
     }
@@ -155,7 +169,14 @@ export class Catalog extends DurableObject {
         return { feed_id, article_id, deleted: true };
       });
     }
-    if (name === "publish_article") return this.#save(input);
+    if (name === "publish_article") {
+      if (feed.max_items === null) return this.#save(input);
+      return this.ctx.storage.transactionSync(() => {
+        const result = this.#save(input);
+        if (result.error || result.duplicate) return result;
+        return { ...result, removed_count: this.#prune(feed_id, feed.max_items) };
+      });
+    }
     if (name === "get_article" || name === "update_article") {
       const row = sql.exec("SELECT * FROM articles WHERE feed_id=? AND id=?", feed_id, input.article_id).toArray()[0];
       if (!row) return { error: "Article not found in this feed" };
@@ -167,6 +188,22 @@ export class Catalog extends DurableObject {
       return this.#save(input, row);
     }
     return { error: "Unknown tool" };
+  }
+
+  // Called inside the same transaction as the limit change or publication.
+  // Sequence is publication order, even for edits and same-millisecond posts.
+  #prune(feed_id, limit) {
+    if (limit === null) return 0;
+    const sql = this.sql;
+    const excess = sql.exec("SELECT seq FROM articles WHERE feed_id=? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+      feed_id, limit).toArray()[0];
+    if (!excess) return 0;
+    sql.exec(`INSERT INTO deleted_retry_keys(feed_id, retry_key)
+      SELECT feed_id, retry_key FROM articles WHERE feed_id=? AND seq<=? AND retry_key IS NOT NULL`,
+      feed_id, excess.seq);
+    const removed = sql.exec("DELETE FROM articles WHERE feed_id=? AND seq<=?", feed_id, excess.seq).rowsWritten;
+    sql.exec("UPDATE feeds SET last_deleted=max(last_deleted+1, ?) WHERE feed_id=?", Date.now(), feed_id);
+    return removed;
   }
 
   #save(input, row) {
@@ -240,6 +277,7 @@ const field = (max, trim = true) => (trim ? z.string().trim() : z.string()).min(
   s => s.isWellFormed() && !/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/u.test(s), "Invalid XML text");
 const feed_id = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/).describe("Feed ID, e.g. daily-news");
 const title = field(250);
+const max_items = z.number().int().positive().nullable().describe("Maximum stored articles. Use null for unlimited retention. Oldest publications are permanently deleted first.");
 const article_id = z.string().uuid();
 const body = field(30000, false).refine(s => !!s.trim(), "Empty article");
 const format = z.enum(["text", "markdown", "html"]);
@@ -248,7 +286,7 @@ const description = field(1000).describe("Briefly explain which topics and artic
 const instructions = z.union([field(10000), z.literal("")]).describe("Private editorial guidance for agents, including tone, structure, formatting and sources. Empty string clears it.");
 
 async function mcp(request, store, origin) {
-  const server = new McpServer({ name: "agent-feed", title: "Agent Feed", version: "1.4.0" }, {
+  const server = new McpServer({ name: "agent-feed", title: "Agent Feed", version: "1.5.0" }, {
     instructions: "Use list_feeds to choose a feed by description. Before drafting, call get_feed_instructions and follow its editorial guidance for the article."
   });
   function tool(name, description, inputSchema, readOnlyHint = false, destructiveHint = false) {
@@ -259,8 +297,11 @@ async function mcp(request, store, origin) {
       return { content: [{ type: "text", text: JSON.stringify(result) }], isError: !!result.error };
     });
   }
-  tool("create_feed", "Create a feed and return its private RSS URL.", { feed_id, title, description: description.optional(), instructions: instructions.optional() });
-  tool("list_feeds", "Choose a feed by ID, title and description of what belongs there.", {}, true);
+  tool("create_feed", "Create a feed and return its private RSS URL. Retention defaults to unlimited.", {
+    feed_id, title, description: description.optional(), instructions: instructions.optional(), max_items: max_items.optional()
+  });
+  tool("list_feeds", "List feeds with their descriptions, article counts and retention limits.", {}, true);
+  tool("set_feed_limit", "Set the number of newest articles to retain. Permanently deletes excess articles immediately and on future publications. Use null to disable.", { feed_id, max_items }, false, true);
   tool("get_feed_instructions", "Read the feed description and private writing instructions before drafting an article.", { feed_id }, true);
   tool("set_feed_instructions", "Replace private writing guidance for this feed. Send an empty string to clear.", { feed_id, instructions }, false, true);
   tool("set_feed_description", "Update the brief description of what belongs in the feed, visible to agents and readers.", { feed_id, description }, false, true);
@@ -279,12 +320,12 @@ async function mcp(request, store, origin) {
     title: title.optional(), body: body.optional(), format: format.optional(),
     link: link.nullable().optional().describe("Use null to remove the link. Omit to preserve it.")
   }, false, true);
-  tool("publish_article", "Read get_feed_instructions before drafting. Publish immediately. Unless the feed specifies otherwise, prefer format=markdown for rich articles with headings, lists, tables, quotes, code, links and HTTPS images. Reuse retry_key for retries of the same article.", {
+  tool("publish_article", "Read get_feed_instructions before drafting. Publish immediately. A feed at its retention limit drops the oldest article. Unless the feed specifies otherwise, prefer format=markdown for rich articles with headings, lists, tables, quotes, code, links and HTTPS images. Reuse retry_key for retries of the same article.", {
     feed_id, title, body,
     format: format.optional().describe("Defaults to plain text. Use markdown for GitHub Flavored Markdown or html for styled HTML. Raw HTML and CSS pass through in both formats. Only publish trusted markup. Use absolute HTTP(S) links and HTTPS image URLs."),
     retry_key: field(128).optional(),
     link: link.optional()
-  });
+  }, false, true);
   const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
   await server.connect(transport);
   return transport.handleRequest(request);

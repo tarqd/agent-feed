@@ -16,8 +16,9 @@ Example request to a connected agent
 
 | Tool | Arguments |
 | --- | --- |
-| create_feed | feed_id, title, optional description and instructions. Returns rss_url. |
-| list_feeds | No arguments. Returns IDs and metadata. |
+| create_feed | feed_id, title, optional description, instructions and max_items. Returns rss_url and max_items. |
+| list_feeds | No arguments. Returns IDs, descriptions, article_count and max_items. |
+| set_feed_limit | feed_id and max_items. Immediately removes excess articles, oldest first. |
 | get_feed_instructions | feed_id. Returns title, description and private writing instructions. |
 | set_feed_instructions | feed_id, instructions. An empty string clears the guidance. |
 | set_feed_description | feed_id, description. Updates the scope shown to agents and subscribers. |
@@ -31,7 +32,22 @@ Example request to a connected agent
 
 Feed IDs are 1–64 lowercase letters, digits, underscores or hyphens starting with a letter or digit. Article titles allow 250 characters and article bodies allow 30,000 (UTF-16 units). Links are optional HTTP(S) URLs. Retry keys are unique per feed. Reusing a key with identical content returns the existing article ID.
 
-Each 256-bit random subscription URL serves RSS 2.0 with the 50 newest articles, most recent first. The database retains older articles and retry keys. Readers poll on their own schedule. Rotation cannot recall cached copies.
+Each 256-bit random subscription URL serves RSS 2.0 with the 50 newest articles, most recent first. Older articles remain available through MCP until deleted or removed by a retention limit. Readers poll on their own schedule. Rotation cannot recall cached copies.
+
+## Keeping the newest articles
+
+Feeds retain unlimited articles by default. Use `list_feeds` to check each feed’s `article_count` and `max_items`. To keep just the 25 newest articles, call `set_feed_limit` with these arguments.
+
+```json
+{
+  "feed_id": "inbox",
+  "max_items": 25
+}
+```
+
+**Lowering the limit permanently deletes excess articles immediately.** Each new publication removes the oldest posts needed to stay within the limit. The tool returns `removed_count`. Original publication order determines which posts expire, even after edits. Expired retry keys remain reserved to prevent delayed requests from recreating old posts.
+
+Set `max_items` to a positive integer when creating a feed or changing its limit. To disable automatic deletion, pass `null` to `set_feed_limit`. Raising or clearing a limit cannot restore deleted content. The RSS response still includes at most 50 items, even when a larger archive is retained. Readers may keep local copies.
 
 ## Editing published articles
 
