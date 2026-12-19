@@ -27,19 +27,32 @@ function render(feed, items, origin) {
       <guid isPermaLink="false">urn:uuid:${item.id}</guid>
       <title>${xml(item.title)}</title>
       <pubDate>${new Date(item.published).toUTCString()}</pubDate>
+      ${item.updated ? `<atom:updated>${new Date(item.updated).toISOString()}</atom:updated>` : ""}
       ${item.link ? "<link>" + xml(item.link) + "</link>" : ""}
       <description>${encoded}</description>
       ${item.html ? `<content:encoded>${encoded}</content:encoded>` : ""}
     </item>`;
   };
   return `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
   <title>${xml(feed.title)}</title>
   <link>${xml(origin)}/</link>
   <description>${xml(feed.description)}</description>
-  <lastBuildDate>${new Date(Math.max(items[0]?.published ?? feed.created, feed.description_updated)).toUTCString()}</lastBuildDate>
+  <lastBuildDate>${new Date(Math.max(items[0]?.published ?? feed.created, feed.description_updated, ...items.map(i => i.updated ?? 0))).toUTCString()}</lastBuildDate>
   ${items.map(article).join("\n")}
 </channel></rss>`;
+}
+
+function summary(row) {
+  return {
+    feed_id: row.feed_id, article_id: row.id, title: row.title, format: row.format,
+    link: row.link, revision: row.revision, published_at: new Date(row.published).toISOString(),
+    updated_at: row.updated ? new Date(row.updated).toISOString() : null
+  };
+}
+
+function sameContent(a, b) {
+  return a.title === b.title && a.body === b.body && a.format === b.format && a.link === b.link;
 }
 
 // One private catalog for this installation. Synchronous SQL keeps each operation atomic.
@@ -69,10 +82,16 @@ export class Catalog extends DurableObject {
       this.sql.exec("ALTER TABLE articles ADD COLUMN format TEXT NOT NULL DEFAULT 'text'");
     if (!columns.some(c => c.name === "html"))
       this.sql.exec("ALTER TABLE articles ADD COLUMN html TEXT");
+    if (!columns.some(c => c.name === "revision"))
+      this.sql.exec("ALTER TABLE articles ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+    if (!columns.some(c => c.name === "updated"))
+      this.sql.exec("ALTER TABLE articles ADD COLUMN updated INTEGER");
+    if (!columns.some(c => c.name === "original_request"))
+      this.sql.exec("ALTER TABLE articles ADD COLUMN original_request TEXT");
   }
 
   run(name, input, origin) {
-    const { feed_id, title, description, link, retry_key, format = "text" } = input;
+    const { feed_id, title, description } = input;
     const sql = this.sql;
     if (name === "list_feeds") {
       return { feeds: sql.exec("SELECT feed_id, title, description FROM feeds ORDER BY feed_id").toArray() };
@@ -107,14 +126,44 @@ export class Catalog extends DurableObject {
       sql.exec("UPDATE feeds SET key=? WHERE feed_id=?", key, feed_id);
       return subscription(key);
     }
-    if (name !== "publish_article") return { error: "Unknown tool" };
-    const body = format === "text" ? input.body.trim() : input.body;
+    if (name === "list_articles") {
+      const limit = input.limit ?? 20;
+      const rows = sql.exec(`SELECT seq,id,feed_id,title,format,link,revision,published,updated
+        FROM articles WHERE feed_id=? AND seq < ? ORDER BY seq DESC LIMIT ?`,
+        feed_id, input.before ?? Number.MAX_SAFE_INTEGER, limit + 1).toArray();
+      const page = rows.slice(0, limit);
+      return { articles: page.map(summary), next_before: rows.length > limit ? page.at(-1).seq : null };
+    }
+    if (name === "publish_article") return this.#save(input);
+    if (name === "get_article" || name === "update_article") {
+      const row = sql.exec("SELECT * FROM articles WHERE feed_id=? AND id=?", feed_id, input.article_id).toArray()[0];
+      if (!row) return { error: "Article not found in this feed" };
+      if (name === "get_article") return { ...summary(row), body: row.body };
+      if (input.revision !== row.revision)
+        return { error: "Article changed. Read get_article and reconcile your edits before retrying.", current_revision: row.revision };
+      if (["title", "body", "format", "link"].every(k => input[k] === undefined))
+        return { error: "Supply at least one of title, body, format or link" };
+      return this.#save(input, row);
+    }
+    return { error: "Unknown tool" };
+  }
+
+  #save(input, row) {
+    const sql = this.sql;
+    const { feed_id, retry_key } = input;
+    const title = input.title ?? row?.title;
+    const format = input.format ?? row?.format ?? "text";
+    const source = input.body ?? row?.body;
+    const body = format === "text" ? source.trim() : source;
+    const link = input.link === undefined ? row?.link ?? null : input.link;
+    const content = { title, body, format, link };
+    if (row && sameContent(content, row)) return { ...summary(row), changed: false };
     if (retry_key) {
       const prior = sql.exec("SELECT * FROM articles WHERE feed_id=? AND retry_key=?", feed_id, retry_key).toArray()[0];
       if (prior) {
-        if (prior.title !== title || prior.body !== body || prior.format !== format || prior.link !== (link ?? null))
-          return { error: "Retry key already used for different content" };
-        return { feed_id, article_id: prior.id, duplicate: true };
+        const original = prior.original_request ? JSON.parse(prior.original_request) : prior;
+        if (!sameContent(original, content)) return { error: "Retry key already used for different content" };
+        return { feed_id, article_id: prior.id, revision: prior.revision, duplicate: true };
       }
     }
     // Parse once at publication. A reader polling the feed never runs the parser.
@@ -127,21 +176,35 @@ export class Catalog extends DurableObject {
       }
       if (html.length > 100000) return { error: "Rendered HTML exceeds 100,000 characters" };
     }
+    if (row) {
+      // Match late publish retries against the initial request, never against an edit.
+      const original = row.retry_key && !row.original_request
+        ? JSON.stringify({ title: row.title, body: row.body, format: row.format, link: row.link })
+        : row.original_request;
+      const updated = Math.max(Date.now(), (row.updated ?? row.published) + 1);
+      const saved = sql.exec(`UPDATE articles SET title=?, body=?, format=?, link=?, html=?,
+        revision=revision+1, updated=?, original_request=? WHERE feed_id=? AND id=? AND revision=?
+        RETURNING id,feed_id,title,format,link,revision,published,updated`,
+        title, body, format, link, html, updated, original, feed_id, row.id, row.revision).one();
+      return { ...summary(saved), changed: true };
+    }
     const id = crypto.randomUUID();
     sql.exec("INSERT INTO articles(id,feed_id,title,body,link,published,retry_key,format,html) VALUES (?,?,?,?,?,?,?,?,?)",
       id, feed_id, title, body, link ?? null, Date.now(), retry_key ?? null, format, html);
-    return { feed_id, article_id: id, duplicate: false };
+    return { feed_id, article_id: id, revision: 1, duplicate: false };
   }
 
   read(key, origin, validator, head) {
     const feed = this.sql.exec("SELECT feed_id,title,description,created,description_updated FROM feeds WHERE key=?", key).toArray()[0];
     if (!feed) return missing();
-    const latest = this.sql.exec("SELECT id FROM articles WHERE feed_id=? ORDER BY seq DESC LIMIT 1", feed.feed_id).toArray()[0];
-    const etag = '"rss1-' + (latest?.id ?? feed.created) + "-" + feed.description_updated + '"';
+    // A change to any visible item must invalidate conditional requests.
+    const visible = this.sql.exec("SELECT id,revision FROM articles WHERE feed_id=? ORDER BY seq DESC LIMIT 50", feed.feed_id).toArray();
+    const revisions = visible.reduce((sum, item) => sum + item.revision, 0);
+    const etag = '"rss2-' + (visible[0]?.id ?? feed.created) + "-" + revisions + "-" + feed.description_updated + '"';
     const rssHeaders = { ...headers, "Content-Type": "application/rss+xml; charset=utf-8", ETag: etag };
     if (validator === etag) return new Response(null, { status: 304, headers: rssHeaders });
     const items = this.sql.exec(`
-      SELECT id, title, link, published,
+      SELECT id, title, link, published, updated,
         CASE WHEN format = 'html' THEN body ELSE html END AS html,
         CASE WHEN format = 'text' THEN body END AS body
       FROM articles WHERE feed_id=? ORDER BY seq DESC LIMIT 50
@@ -154,11 +217,15 @@ const field = (max, trim = true) => (trim ? z.string().trim() : z.string()).min(
   s => s.isWellFormed() && !/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/u.test(s), "Invalid XML text");
 const feed_id = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/).describe("Feed ID, e.g. daily-news");
 const title = field(250);
+const article_id = z.string().uuid();
+const body = field(30000, false).refine(s => !!s.trim(), "Empty article");
+const format = z.enum(["text", "markdown", "html"]);
+const link = field(2048).refine(s => URL.canParse(s) && /^https?:\/\//i.test(s) && !/[\s\\]/.test(s), "Use an HTTP(S) URL");
 const description = field(1000).describe("Briefly explain which topics and articles belong in this feed. Visible to RSS subscribers.");
 const instructions = z.union([field(10000), z.literal("")]).describe("Private editorial guidance for agents, including tone, structure, formatting and sources. Empty string clears it.");
 
 async function mcp(request, store, origin) {
-  const server = new McpServer({ name: "agent-feed", title: "Agent Feed", version: "1.2.0" }, {
+  const server = new McpServer({ name: "agent-feed", title: "Agent Feed", version: "1.3.0" }, {
     instructions: "Use list_feeds to choose a feed by description. Before drafting, call get_feed_instructions and follow its editorial guidance for the article."
   });
   function tool(name, description, inputSchema, readOnlyHint = false, destructiveHint = false) {
@@ -176,11 +243,20 @@ async function mcp(request, store, origin) {
   tool("set_feed_description", "Update the brief description of what belongs in the feed, visible to agents and readers.", { feed_id, description }, false, true);
   tool("get_feed_url", "Retrieve a private subscription URL. Only share with intended readers.", { feed_id }, true);
   tool("rotate_feed_url", "Invalidate all existing subscriptions to this feed and return its new URL.", { feed_id }, false, true);
+  tool("list_articles", "Find article IDs and revisions in this feed, newest first. Pass next_before as before for older posts.", {
+    feed_id, limit: z.number().int().min(1).max(50).optional(), before: z.number().int().positive().optional()
+  }, true);
+  tool("get_article", "Read the current article including its editable source and revision.", { feed_id, article_id }, true);
+  tool("update_article", "Edit a published article in place. Read get_article and get_feed_instructions first. Supply only changed fields. Body replaces the full source. The GUID and publication date stay fixed.", {
+    feed_id, article_id, revision: z.number().int().positive().describe("Current revision from get_article"),
+    title: title.optional(), body: body.optional(), format: format.optional(),
+    link: link.nullable().optional().describe("Use null to remove the link. Omit to preserve it.")
+  }, false, true);
   tool("publish_article", "Read get_feed_instructions before drafting. Publish immediately. Unless the feed specifies otherwise, prefer format=markdown for rich articles with headings, lists, tables, quotes, code, links and HTTPS images. Reuse retry_key for retries of the same article.", {
-    feed_id, title, body: field(30000, false).refine(s => !!s.trim(), "Empty article"),
-    format: z.enum(["text", "markdown", "html"]).optional().describe("Defaults to plain text. Use markdown for GitHub Flavored Markdown or html for styled HTML. Raw HTML and CSS pass through in both formats. Only publish trusted markup. Use absolute HTTP(S) links and HTTPS image URLs."),
+    feed_id, title, body,
+    format: format.optional().describe("Defaults to plain text. Use markdown for GitHub Flavored Markdown or html for styled HTML. Raw HTML and CSS pass through in both formats. Only publish trusted markup. Use absolute HTTP(S) links and HTTPS image URLs."),
     retry_key: field(128).optional(),
-    link: field(2048).refine(s => URL.canParse(s) && /^https?:\/\//i.test(s) && !/[\s\\]/.test(s), "Use an HTTP(S) URL").optional()
+    link: link.optional()
   });
   const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
   await server.connect(transport);
