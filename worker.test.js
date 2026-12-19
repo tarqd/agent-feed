@@ -27,7 +27,9 @@ test("MCP to private RSS", async t => {
     assert.equal(!!res.isError,error,res.content[0].text);
     if (!error) return JSON.parse(res.content[0].text);
   };
-  assert.equal((await client.listTools()).tools.length,11);
+  const tools = (await client.listTools()).tools;
+  assert.equal(tools.length,12);
+  assert.equal(tools.find(t => t.name === "delete_article").annotations.destructiveHint,true);
   const a = {feed_id:"a"}, b = {feed_id:"b"};
   const {rss_url:first} = await call("create_feed",{...a,title:"A & <B>"});
   const {rss_url:second} = await call("create_feed",{...b,title:"Other",instructions:"Use a table",description:"Weather updates"});
@@ -146,5 +148,37 @@ test("MCP to private RSS", async t => {
   assert.equal(final.description,html);
   await call("update_article",{...ref,revision:4,format:"text"});
   assert.equal((await get(second)).item[1]["content:encoded"],undefined);
+
+  const tag = async () => (await fetch(second,{method:"HEAD"})).headers.get("etag");
+  const preDelete = await tag();
+  await call("delete_article",{...ref,...a},true);
+  await call("delete_article",{...ref,revision:1},true);
+  assert.equal(await tag(),preDelete);
+  assert.deepEqual(await call("delete_article",ref),{...ref,deleted:true});
+  assert.equal((await fetch(second,{headers:{"if-none-match":preDelete}})).status,200);
+  assert.equal((await get(second)).item.guid,styled.guid);
+  assert.equal((await call("list_articles",b)).articles.length,1);
+  await call("get_article",ref,true);
+  await call("update_article",{...ref,revision:5,title:"Gone"},true);
+  await call("delete_article",ref,true);
+  await call("publish_article",markdown,true);
+  assert.equal((await get(rotated)).item.length,2);
+  await call("delete_article",{...b,article_id:page.articles[0].article_id,revision:1});
+  assert.equal((await get(second)).item,undefined);
+
+  // Removing a non-leading item in a full feed keeps the count and revision sum equal.
+  const ids = [];
+  for (let i=0; i<51; i++) {
+    const post = await call("publish_article",{...b,title:"Entry "+i,body:"Post"});
+    ids.push(post.article_id);
+  }
+  const fullTag = await tag();
+  assert.equal((await get(second)).item[49].title,"Entry 1");
+  await call("delete_article",{...b,article_id:ids[20]});
+  assert.notEqual(await tag(),fullTag);
+  const window = (await get(second)).item;
+  assert.equal(window.length,50);
+  assert.equal(window[49].title,"Entry 0");
+  assert.ok(!window.some(i => i.title==="Entry 20"));
   await client.close();
 });

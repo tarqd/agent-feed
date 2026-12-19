@@ -25,6 +25,7 @@ Example request to a connected agent
 | list_articles | feed_id, optional limit and before. Lists posts newest first. |
 | get_article | feed_id, article_id. Returns editable source and revision. |
 | update_article | feed_id, article_id, revision and one or more of title, body, format or link. |
+| delete_article | feed_id, article_id and optional revision. Permanently removes one post. |
 | get_feed_url | feed_id. Returns the current rss_url. |
 | rotate_feed_url | feed_id. Replaces the URL immediately. Resubscribe with the new URL. |
 
@@ -52,6 +53,22 @@ For example, to correct a headline, use the ID and revision returned by `get_art
 Edits preserve the GUID, publication date and feed position. Edited items include an Atom update timestamp. Readers decide whether to refresh previously downloaded items. Posts outside the latest 50 remain editable but stay outside the RSS window.
 
 When an article has a publication retry key, the database retains the initial request content to recognize late retries. Retrying the original publish cannot overwrite an edit.
+
+## Deleting an article
+
+Find the post with `list_articles` and check its title and source with `get_article`. Call `delete_article` with the feed ID and article ID. Including the current revision protects against deleting a post that another agent has just edited.
+
+```json
+{
+  "feed_id": "inbox",
+  "article_id": "cc91920d-723c-4ffa-8126-c279121d5185",
+  "revision": 2
+}
+```
+
+Deletion removes the article and any stored original request from the database. There is no undo tool. If the post had a retry key, that key stays reserved for the feed to prevent accidental republication. A missing article, a mismatched feed or a stale revision returns an error without changing any posts.
+
+The next RSS fetch reflects the deletion. Readers may keep previously downloaded copies.
 
 ## Feed descriptions and writing instructions
 

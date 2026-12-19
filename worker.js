@@ -38,7 +38,7 @@ function render(feed, items, origin) {
   <title>${xml(feed.title)}</title>
   <link>${xml(origin)}/</link>
   <description>${xml(feed.description)}</description>
-  <lastBuildDate>${new Date(Math.max(items[0]?.published ?? feed.created, feed.description_updated, ...items.map(i => i.updated ?? 0))).toUTCString()}</lastBuildDate>
+  <lastBuildDate>${new Date(Math.max(items[0]?.published ?? feed.created, feed.description_updated, feed.last_deleted, ...items.map(i => i.updated ?? 0))).toUTCString()}</lastBuildDate>
   ${items.map(article).join("\n")}
 </channel></rss>`;
 }
@@ -69,6 +69,10 @@ export class Catalog extends DurableObject {
         title TEXT, body TEXT, link TEXT, published INTEGER, retry_key TEXT,
         UNIQUE(feed_id, retry_key)
       );
+      CREATE TABLE IF NOT EXISTS deleted_retry_keys (
+        feed_id TEXT REFERENCES feeds(feed_id), retry_key TEXT NOT NULL,
+        PRIMARY KEY(feed_id, retry_key)
+      );
       CREATE INDEX IF NOT EXISTS recent ON articles(feed_id, seq DESC);
     `);
     // Upgrade existing catalogs without rewriting article bodies or IDs.
@@ -77,6 +81,8 @@ export class Catalog extends DurableObject {
       this.sql.exec("ALTER TABLE feeds ADD COLUMN instructions TEXT NOT NULL DEFAULT ''");
     if (!feedColumns.some(c => c.name === "description_updated"))
       this.sql.exec("ALTER TABLE feeds ADD COLUMN description_updated INTEGER NOT NULL DEFAULT 0");
+    if (!feedColumns.some(c => c.name === "last_deleted"))
+      this.sql.exec("ALTER TABLE feeds ADD COLUMN last_deleted INTEGER NOT NULL DEFAULT 0");
     const columns = this.sql.exec("PRAGMA table_info(articles)").toArray();
     if (!columns.some(c => c.name === "format"))
       this.sql.exec("ALTER TABLE articles ADD COLUMN format TEXT NOT NULL DEFAULT 'text'");
@@ -134,6 +140,21 @@ export class Catalog extends DurableObject {
       const page = rows.slice(0, limit);
       return { articles: page.map(summary), next_before: rows.length > limit ? page.at(-1).seq : null };
     }
+    if (name === "delete_article") {
+      const { article_id, revision } = input;
+      return this.ctx.storage.transactionSync(() => {
+        const row = sql.exec("SELECT revision,retry_key FROM articles WHERE feed_id=? AND id=?", feed_id, article_id).toArray()[0];
+        if (!row) return { error: "Article not found in this feed" };
+        if (revision !== undefined && revision !== row.revision)
+          return { error: "Article changed. Review get_article before deleting.", current_revision: row.revision };
+        // Retain only the retry key so a delayed publish cannot recreate a deleted post.
+        if (row.retry_key)
+          sql.exec("INSERT INTO deleted_retry_keys(feed_id,retry_key) VALUES (?,?)", feed_id, row.retry_key);
+        sql.exec("DELETE FROM articles WHERE feed_id=? AND id=?", feed_id, article_id);
+        sql.exec("UPDATE feeds SET last_deleted=max(last_deleted+1, ?) WHERE feed_id=?", Date.now(), feed_id);
+        return { feed_id, article_id, deleted: true };
+      });
+    }
     if (name === "publish_article") return this.#save(input);
     if (name === "get_article" || name === "update_article") {
       const row = sql.exec("SELECT * FROM articles WHERE feed_id=? AND id=?", feed_id, input.article_id).toArray()[0];
@@ -159,6 +180,8 @@ export class Catalog extends DurableObject {
     const content = { title, body, format, link };
     if (row && sameContent(content, row)) return { ...summary(row), changed: false };
     if (retry_key) {
+      if (sql.exec("SELECT 1 FROM deleted_retry_keys WHERE feed_id=? AND retry_key=?", feed_id, retry_key).toArray().length)
+        return { error: "This retry key belongs to a deleted article. Use a new key only for an intentional new publication." };
       const prior = sql.exec("SELECT * FROM articles WHERE feed_id=? AND retry_key=?", feed_id, retry_key).toArray()[0];
       if (prior) {
         const original = prior.original_request ? JSON.parse(prior.original_request) : prior;
@@ -195,12 +218,12 @@ export class Catalog extends DurableObject {
   }
 
   read(key, origin, validator, head) {
-    const feed = this.sql.exec("SELECT feed_id,title,description,created,description_updated FROM feeds WHERE key=?", key).toArray()[0];
+    const feed = this.sql.exec("SELECT feed_id,title,description,created,description_updated,last_deleted FROM feeds WHERE key=?", key).toArray()[0];
     if (!feed) return missing();
     // A change to any visible item must invalidate conditional requests.
     const visible = this.sql.exec("SELECT id,revision FROM articles WHERE feed_id=? ORDER BY seq DESC LIMIT 50", feed.feed_id).toArray();
     const revisions = visible.reduce((sum, item) => sum + item.revision, 0);
-    const etag = '"rss2-' + (visible[0]?.id ?? feed.created) + "-" + revisions + "-" + feed.description_updated + '"';
+    const etag = '"rss2-' + (visible[0]?.id ?? feed.created) + "-" + revisions + "-" + feed.description_updated + "-" + feed.last_deleted + '"';
     const rssHeaders = { ...headers, "Content-Type": "application/rss+xml; charset=utf-8", ETag: etag };
     if (validator === etag) return new Response(null, { status: 304, headers: rssHeaders });
     const items = this.sql.exec(`
@@ -225,7 +248,7 @@ const description = field(1000).describe("Briefly explain which topics and artic
 const instructions = z.union([field(10000), z.literal("")]).describe("Private editorial guidance for agents, including tone, structure, formatting and sources. Empty string clears it.");
 
 async function mcp(request, store, origin) {
-  const server = new McpServer({ name: "agent-feed", title: "Agent Feed", version: "1.3.0" }, {
+  const server = new McpServer({ name: "agent-feed", title: "Agent Feed", version: "1.4.0" }, {
     instructions: "Use list_feeds to choose a feed by description. Before drafting, call get_feed_instructions and follow its editorial guidance for the article."
   });
   function tool(name, description, inputSchema, readOnlyHint = false, destructiveHint = false) {
@@ -247,6 +270,10 @@ async function mcp(request, store, origin) {
     feed_id, limit: z.number().int().min(1).max(50).optional(), before: z.number().int().positive().optional()
   }, true);
   tool("get_article", "Read the current article including its editable source and revision.", { feed_id, article_id }, true);
+  tool("delete_article", "Permanently delete one article from the specified feed. Confirm the target with get_article first. Readers may retain cached copies.", {
+    feed_id, article_id,
+    revision: z.number().int().positive().optional().describe("Pass the revision from get_article to prevent deletion after a concurrent edit.")
+  }, false, true);
   tool("update_article", "Edit a published article in place. Read get_article and get_feed_instructions first. Supply only changed fields. Body replaces the full source. The GUID and publication date stay fixed.", {
     feed_id, article_id, revision: z.number().int().positive().describe("Current revision from get_article"),
     title: title.optional(), body: body.optional(), format: format.optional(),
